@@ -1,20 +1,25 @@
-import hashlib, json, os, time
+import hashlib
+import json
+import os
+import time
+
 import numpy as np
 import requests
+
 import config
 from features import describe
 
-# Read-only snapshot of real OpenJev answers (post-fix prompt) shipped with the
-# repo, so the public demo can show Jev's results without an API key.
+# OpenJev answers saved from a real run, so the demo can show them without an API key.
 SNAPSHOT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "sample_data", "jev_answers.json")
 
 
 class BaselinePredictor:
-    """Simple formula guesser. Works with no API key.
+    """A simple trend formula that needs no API key.
 
-    It measures the trend in 'volatility units' and leans up if price is above
-    its 20-hour average, down if below. It never favours 'flat'.
+    It measures how far the price is from its 20-hour average in units of
+    volatility, and leans up above the average and down below it. It never
+    rates "flat" as the most likely outcome.
     """
     name = "baseline"
 
@@ -33,7 +38,7 @@ class BaselinePredictor:
 
 
 class JevPredictor:
-    """Talks to Jev / OpenJev. Answers are cached on disk so re-runs cost nothing."""
+    """Asks OpenJev for probabilities. Answers are cached on disk, so repeat runs are free."""
     name = "jev"
 
     def __init__(self):
@@ -46,13 +51,12 @@ class JevPredictor:
 
     @staticmethod
     def key(ts, row):
-        # The key includes a fingerprint of the exact text sent, so if the prompt
-        # ever changes, old cached answers are not silently reused.
+        # Include a hash of the prompt text so a changed prompt never reuses old answers.
         digest = hashlib.md5(describe(row).encode()).hexdigest()[:12]
         return f"{config.MODEL}|{ts}|{config.HORIZON}|{config.FLAT_BAND}|{digest}"
 
     def missing(self, feats):
-        """How many bars would need a NEW (paid) API call."""
+        """How many bars are not cached yet and would need an API call."""
         return sum(self.key(ts, row) not in self.cache for ts, row in feats.iterrows())
 
     def _ask(self, state):
@@ -76,7 +80,7 @@ class JevPredictor:
         for attempt in range(4):
             r = requests.post(f"{config.BASE_URL}/v1/systemone", json=body,
                               headers=headers, timeout=60)
-            if r.status_code in (429, 529):      # busy or rate-limited: wait and retry
+            if r.status_code in (429, 529):      # rate-limited or busy, try again shortly
                 time.sleep(2 * (attempt + 1))
                 continue
             r.raise_for_status()
@@ -87,8 +91,8 @@ class JevPredictor:
     def _parse(resp):
         ans = resp["answers"]["direction"]
         probs = ans["probabilities"]
-        if isinstance(probs, list):                # list in the order up, down, flat
-            probs = dict(zip(config.CLASSES, probs))
+        if isinstance(probs, list):                # in the order up, down, flat
+            probs = dict(zip(config.CLASSES, probs, strict=True))
         return {f"p_{c}": float(probs.get(c, 0.0)) for c in config.CLASSES}
 
     def predict(self, ts, row):
@@ -101,6 +105,6 @@ class JevPredictor:
         return self.cache[key]
 
     def flush(self):
-        if self.new_calls:                         # nothing new -> don't rewrite the file
+        if self.new_calls:
             with open(config.CACHE_FILE, "w") as f:
                 json.dump(self.cache, f)

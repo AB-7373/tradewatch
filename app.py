@@ -1,64 +1,43 @@
-"""TradeWatch dashboard.   Run with:  streamlit run app.py"""
-import os
+"""TradeWatch dashboard. Run with: streamlit run app.py"""
+import datetime as dt
+from pathlib import Path
+
+import pandas as pd
 import streamlit as st
+
+import config
+from charts import equity_chart, price_chart, reliability_chart
+from compare import PRESETS
+from data import MARKET_TZ, load_bars
+from features import add_features
+from pipeline import build_predictor, poll_step, run_analysis, summarize
+from signals import Rules
+from trades import apply_capital
+
+HERE = Path(__file__).parent
+JEV_WINDOW = (dt.date(2026, 9, 14), dt.date(2026, 10, 7))   # dates with saved OpenJev answers
+MAX_NEW_CALLS = 300
 
 st.set_page_config(page_title="TradeWatch", layout="wide")
 
 
-def _load_secrets():
-    """On Streamlit Cloud, keys live in Settings > Secrets, never in the code.
-    Optional JEV_PASSCODE: if set, the paid predictor only runs for people who know it."""
+def load_secrets():
+    """Read API settings from Streamlit's Secrets (never from the code).
+    Returns JEV_PASSCODE if one is set: new OpenJev calls then need it."""
     try:
-        for k in ("TYPESAFE_API_KEY", "TYPESAFE_BASE_URL", "JEV_MODEL"):
-            if k in st.secrets:
-                os.environ[k] = str(st.secrets[k])
-        return str(st.secrets["JEV_PASSCODE"]) if "JEV_PASSCODE" in st.secrets else None
-    except Exception:
+        secrets = dict(st.secrets)
+    except Exception:            # no secrets file, e.g. when running locally
         return None
+    config.API_KEY = str(secrets.get("TYPESAFE_API_KEY", config.API_KEY))
+    config.BASE_URL = str(secrets.get("TYPESAFE_BASE_URL", config.BASE_URL))
+    config.MODEL = str(secrets.get("JEV_MODEL", config.MODEL))
+    passcode = secrets.get("JEV_PASSCODE")
+    return str(passcode) if passcode else None
 
 
-PASSCODE = _load_secrets()
+PASSCODE = load_secrets()
+st.markdown(f"<style>{(HERE / 'style.css').read_text()}</style>", unsafe_allow_html=True)
 
-import datetime as dt                                   # noqa: E402  (after secrets on purpose)
-import altair as alt                                    # noqa: E402
-import pandas as pd                                     # noqa: E402
-import config                                           # noqa: E402
-from compare import PRESETS                             # noqa: E402
-from data import MARKET_TZ, load_bars                   # noqa: E402
-from features import add_features                       # noqa: E402
-from pipeline import (build_predictor, equity_curve, poll_step,           # noqa: E402
-                      run_analysis, summarize)
-from signals import Cfg                                 # noqa: E402
-
-INK, RUST, GREEN, MUTED, GRID = "#24446b", "#b04a32", "#2f7a55", "#8a8478", "#e7e3da"
-JEV_WINDOW = (dt.date(2026, 9, 14), dt.date(2026, 10, 7))   # bars with bundled OpenJev answers
-MAX_NEW_CALLS = 300
-
-st.markdown("""
-<style>
-.block-container {padding-top: 2.2rem; max-width: 1180px;}
-.stAppDeployButton {display: none;}
-h1 {font-weight: 600; letter-spacing: -0.01em; margin-bottom: 0;}
-.tw-lede {color: #55524b; font-size: 1.02rem; max-width: 760px; margin: 0.3rem 0 1.4rem 0;}
-.tw-score {display: grid; grid-template-columns: repeat(5, 1fr); border-top: 1px solid #1c1c1a;
-           border-bottom: 1px solid #dedad1; margin: 0.4rem 0 1.6rem 0;}
-.tw-score > div {padding: 0.7rem 0.9rem 0.8rem 0; border-right: 1px solid #ece9e1;}
-.tw-score > div:last-child {border-right: none;}
-.tw-score .lbl {display: block; font-size: 0.72rem; text-transform: uppercase;
-                letter-spacing: 0.06em; color: #6f6b62;}
-.tw-score .val {display: block; font-family: "Source Serif Pro", "Source Serif 4", Georgia, serif;
-                font-size: 1.75rem; line-height: 1.25; color: #1c1c1a;}
-.tw-score .sub {display: block; font-size: 0.8rem; color: #6f6b62;}
-.tw-verdict {border-left: 3px solid #24446b; padding: 0.2rem 0 0.2rem 1rem; margin: 0.6rem 0 1.2rem 0;}
-.tw-verdict h3 {margin: 0 0 0.35rem 0; font-size: 1.35rem;}
-.tw-verdict p {margin: 0 0 0.35rem 0; color: #33312c; max-width: 820px;}
-.tw-note {color: #6f6b62; font-size: 0.88rem;}
-@media (max-width: 800px) {.tw-score {grid-template-columns: repeat(2, 1fr);}}
-</style>
-""", unsafe_allow_html=True)
-
-
-# ---------------------------------------------------------------- helpers
 
 def pct(x, signed=False):
     return "–" if x is None else (f"{x:+.2%}" if signed else f"{x:.1%}")
@@ -70,20 +49,15 @@ def fetch_bars(start, end):
 
 
 @st.cache_data(show_spinner="Replaying bars one at a time…", max_entries=50)
-def backtest(bars, predictor, cfg_values, capital):
-    cfg = Cfg(**cfg_values)
-    r = run_analysis(None, None, predictor, cfg, capital, bars=bars)
-    return r, summarize(r, cfg)
+def backtest(bars, predictor, rule_values, capital):
+    rules = Rules(**rule_values)
+    run = run_analysis(None, None, predictor, rules, capital, bars=bars)
+    return run, summarize(run, rules)
 
 
-def naive_ist(idx):
-    """Charts show market (IST) clock time no matter where the viewer is."""
-    return pd.DatetimeIndex(idx).tz_convert(MARKET_TZ).tz_localize(None)
-
-
-def verdict(s, cfg, who):
-    acc, maj, mc = s["accuracy"], s["majority_accuracy"], s["majority_class"]
-    beats = sum(v["skill"] > 0 for v in s["brier"].values())
+def verdict(summary, rules, who):
+    acc, maj, mc = summary["accuracy"], summary["majority_accuracy"], summary["majority_class"]
+    beats = sum(v["skill"] > 0 for v in summary["brier"].values())
     gap = acc - maj
     if beats == 0 and gap <= 0.02:
         head = "No evidence this model's confidence can be trusted"
@@ -93,117 +67,52 @@ def verdict(s, cfg, who):
         head = "Mixed evidence, not enough to trust it"
     cmp = "better than" if gap > 0.02 else ("about the same as" if gap >= -0.02 else "worse than")
     lines = [
-        f"Over {s['bars_graded']} graded hours, {who} picked the right 3-hour outcome "
+        f"Over {summary['bars_graded']} graded hours, {who} picked the right 3-hour outcome "
         f"{acc:.0%} of the time, {cmp} always guessing “{mc}” ({maj:.0%}).",
         f"Its probabilities beat a lazy “always guess the average” forecast on {beats} of 3 outcomes"
         + (", so its stated confidence is not honest." if beats == 0 else "."),
     ]
-    n = s["trades"]
+    n = summary["trades"]
     if n == 0:
-        lines.append(f"The rules never fired: the model was never at least {cfg.entry:.0%} sure for "
-                     f"{cfg.persist} hours in a row. Declining to trade is the system working as intended.")
+        lines.append(f"The rules never fired: the model was never at least {rules.entry:.0%} sure for "
+                     f"{rules.persist} hours in a row. Declining to trade is the system working as intended.")
     else:
-        lines.append(f"Trading on it took {n} paper trade{'s' if n != 1 else ''} ({s['wins']} won) and "
-                     f"returned {pct(s['strategy_return'], True)}, against "
-                     f"{pct(s['buy_and_hold_return'], True)} for buy-and-hold."
+        lines.append(f"Trading on it took {n} paper trade{'s' if n != 1 else ''} ({summary['wins']} won) and "
+                     f"returned {pct(summary['strategy_return'], True)}, against "
+                     f"{pct(summary['buy_and_hold_return'], True)} for buy-and-hold."
                      + (" That is far too few trades to mean anything on its own." if n < 10 else ""))
     body = "".join(f"<p>{x}</p>" for x in lines)
     st.markdown(f'<div class="tw-verdict"><h3>{head}</h3>{body}</div>', unsafe_allow_html=True)
 
 
-def scorecard(s, cfg):
-    skills = [v["skill"] for v in s["brier"].values()]
+def scorecard(summary, rules):
+    skills = [v["skill"] for v in summary["brier"].values()]
     cells = [
-        ("Bars graded", f"{s['bars_graded']}", "hourly, 3-hour outcome"),
-        ("Accuracy", pct(s["accuracy"]), f"always “{s['majority_class']}”: {pct(s['majority_accuracy'])}"),
+        ("Bars graded", f"{summary['bars_graded']}", "hourly, 3-hour outcome"),
+        ("Accuracy", pct(summary["accuracy"]),
+         f"always “{summary['majority_class']}”: {pct(summary['majority_accuracy'])}"),
         ("Brier skill", f"{sum(skills) / 3:+.2f}", "mean of up/down/flat; above 0 beats lazy"),
-        ("Paper trades", f"{s['trades']}",
-         f"{s['wins']} won" if s["trades"] else "filter declined"),
-        ("Return", pct(s["strategy_return"], True), f"buy-and-hold {pct(s['buy_and_hold_return'], True)}"),
+        ("Paper trades", f"{summary['trades']}",
+         f"{summary['wins']} won" if summary["trades"] else "filter declined"),
+        ("Return", pct(summary["strategy_return"], True),
+         f"buy-and-hold {pct(summary['buy_and_hold_return'], True)}"),
     ]
     html = "".join(f'<div><span class="lbl">{a}</span><span class="val">{b}</span>'
                    f'<span class="sub">{c}</span></div>' for a, b, c in cells)
     st.markdown(f'<div class="tw-score">{html}</div>', unsafe_allow_html=True)
 
 
-def reliability_chart(cls, v):
-    t = v["table"]
-    diag = alt.Chart(pd.DataFrame({"x": [0, 1], "y": [0, 1]})).mark_line(
-        strokeDash=[4, 4], color=MUTED, strokeWidth=1).encode(x="x:Q", y="y:Q")
-    ax = dict(scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%", tickCount=5, gridColor=GRID))
-    base = alt.Chart(t).encode(
-        x=alt.X("avg_predicted:Q", title="Model said", **ax),
-        y=alt.Y("actual_freq:Q", title="Actually happened", **ax))
-    line = base.mark_line(color=INK, strokeWidth=1.4)
-    dots = base.mark_circle(color=INK, opacity=0.9).encode(
-        size=alt.Size("count:Q", scale=alt.Scale(range=[25, 420]), legend=None),
-        tooltip=[alt.Tooltip("avg_predicted:Q", title="model said", format=".0%"),
-                 alt.Tooltip("actual_freq:Q", title="happened", format=".0%"),
-                 alt.Tooltip("count:Q", title="bars")])
-    title = alt.TitleParams(cls.capitalize(), subtitle=f"Brier skill {v['skill']:+.2f}",
-                            anchor="start", fontSize=15, subtitleColor="#6f6b62")
-    return (diag + line + dots).properties(height=250, title=title)
-
-
-def price_chart(feats, trades):
-    px = pd.DataFrame({"time": naive_ist(feats.index), "close": feats["close"].values})
-    line = alt.Chart(px).mark_line(color="#5d5a53", strokeWidth=1.1).encode(
-        x=alt.X("time:T", title=None, axis=alt.Axis(format="%d %b", gridColor=GRID)),
-        y=alt.Y("close:Q", title="NIFTY 50", scale=alt.Scale(zero=False),
-                axis=alt.Axis(gridColor=GRID)),
-        tooltip=[alt.Tooltip("time:T", format="%d %b %H:%M"), alt.Tooltip("close:Q", format=",.0f")])
-    layers = [line]
-    if trades:
-        t = pd.DataFrame(trades)
-        seg = pd.DataFrame({
-            "t0": naive_ist(pd.to_datetime(t["entry_time"])), "p0": t["entry_price"],
-            "t1": naive_ist(pd.to_datetime(t["exit_time"])), "p1": t["exit_price"],
-            "side": t["side"], "ret": t["ret"], "status": t["status"]})
-        color = alt.Color("side:N", scale=alt.Scale(domain=["long", "short"], range=[GREEN, RUST]),
-                          legend=alt.Legend(title=None, orient="top"))
-        tip = [alt.Tooltip("side:N"), alt.Tooltip("t0:T", title="entry", format="%d %b %H:%M"),
-               alt.Tooltip("t1:T", title="exit", format="%d %b %H:%M"),
-               alt.Tooltip("ret:Q", title="return", format="+.2%"), alt.Tooltip("status:N")]
-        layers += [
-            alt.Chart(seg).mark_rule(strokeWidth=2.5, opacity=0.8).encode(
-                x="t0:T", x2="t1:T", y="p0:Q", y2="p1:Q", color=color, tooltip=tip),
-            alt.Chart(seg).mark_point(filled=True, size=70).encode(
-                x="t0:T", y="p0:Q", color=color, tooltip=tip,
-                shape=alt.Shape("side:N", scale=alt.Scale(domain=["long", "short"],
-                                range=["triangle-up", "triangle-down"]), legend=None)),
-            alt.Chart(seg).mark_point(size=45, strokeWidth=1.5).encode(
-                x="t1:T", y="p1:Q", color=color, tooltip=tip),
-        ]
-    return alt.layer(*layers).properties(height=300)
-
-
-def equity_chart(r):
-    feats, cap = r["feats"], r["start_capital"]
-    times = naive_ist(feats.index)
-    bh = pd.DataFrame({"time": times, "value": cap * feats["close"].values / feats["open"].iloc[0],
-                       "line": "Buy and hold"})
-    strat = pd.DataFrame({"time": times, "line": "Strategy (paper)",
-                          "value": equity_curve(feats, r["trades"], cap).values})
-    df = pd.concat([bh, strat])
-    return alt.Chart(df).mark_line(strokeWidth=1.6).encode(
-        x=alt.X("time:T", title=None, axis=alt.Axis(format="%d %b", gridColor=GRID)),
-        y=alt.Y("value:Q", title="Account (₹)", scale=alt.Scale(zero=False),
-                axis=alt.Axis(format=",.0f", gridColor=GRID)),
-        color=alt.Color("line:N", scale=alt.Scale(domain=["Strategy (paper)", "Buy and hold"],
-                        range=[INK, "#b9b4a8"]), legend=alt.Legend(title=None, orient="top")),
-        tooltip=[alt.Tooltip("line:N", title=""), alt.Tooltip("time:T", format="%d %b %H:%M"),
-                 alt.Tooltip("value:Q", format=",.0f")],
-    ).properties(height=220)
+def fmt_time(col):
+    return pd.to_datetime(col).dt.tz_convert(MARKET_TZ).dt.strftime("%d %b %H:%M")
 
 
 def trade_table(trades):
     t = pd.DataFrame(trades)
-    fmt = lambda s: pd.to_datetime(s).dt.tz_convert(MARKET_TZ).dt.strftime("%d %b %H:%M")
     out = pd.DataFrame({
         "Side": t["side"].str.capitalize(),
-        "Signal": fmt(t["signal_time"]),
-        "Entry": fmt(t["entry_time"]), "Entry price": t["entry_price"],
-        "Exit": fmt(t["exit_time"]), "Exit price": t["exit_price"],
+        "Signal": fmt_time(t["signal_time"]),
+        "Entry": fmt_time(t["entry_time"]), "Entry price": t["entry_price"],
+        "Exit": fmt_time(t["exit_time"]), "Exit price": t["exit_price"],
         "Return": t["ret"] * 100, "P&L (₹)": t["pnl"], "Status": t["status"].str.capitalize(),
     })
     st.dataframe(out, hide_index=True, width="stretch", column_config={
@@ -214,24 +123,22 @@ def trade_table(trades):
     })
 
 
-# ---------------------------------------------------------------- sidebar
-
-ss = st.session_state
+session = st.session_state
 today = pd.Timestamp.now(tz=MARKET_TZ).date()
-ss.setdefault("start", today - dt.timedelta(days=90))
-ss.setdefault("end", today)
+session.setdefault("start", today - dt.timedelta(days=90))
+session.setdefault("end", today)
 for k, v in next(iter(PRESETS.values())).items():
-    ss.setdefault(k, v)
+    session.setdefault(k, v)
 
 
 def apply_preset():
-    if ss.preset in PRESETS:
-        for k, v in PRESETS[ss.preset].items():
-            ss[k] = v
+    if session.preset in PRESETS:
+        for k, v in PRESETS[session.preset].items():
+            session[k] = v
 
 
 def use_jev_window():
-    ss.start, ss.end = JEV_WINDOW
+    session.start, session.end = JEV_WINDOW
 
 
 with st.sidebar:
@@ -264,8 +171,6 @@ with st.sidebar:
         else:
             can_spend = st.text_input("Passcode for new API calls", type="password") == PASSCODE
 
-# ---------------------------------------------------------------- page
-
 st.title("TradeWatch")
 st.markdown('<p class="tw-lede">A shadow test for AI market predictions. It replays hourly NIFTY 50 '
             'prices one bar at a time, asks a model how likely the next three hours are to go up, down '
@@ -274,8 +179,8 @@ st.markdown('<p class="tw-lede">A shadow test for AI market predictions. It repl
             unsafe_allow_html=True)
 
 try:
-    cfg = Cfg(entry=ss.entry, exit=ss.exit, persist=ss.persist, cooldown=ss.cooldown,
-              cost=cost_pct / 100)
+    rules = Rules(entry=session.entry, exit=session.exit, persist=session.persist,
+                  cooldown=session.cooldown, cost=cost_pct / 100)
 except ValueError as e:
     st.error(str(e))
     st.stop()
@@ -314,14 +219,14 @@ with tab_bt:
             st.stop()
 
     try:
-        r, s = backtest(bars, predictor, cfg.__dict__, capital)
+        run, summary = backtest(bars, predictor, rules.__dict__, capital)
     except Exception as e:                                  # API errors, parsing errors
         st.error(f"The run failed: {e}")
         st.stop()
 
     who = "the baseline formula" if predictor == "baseline" else "OpenJev"
-    verdict(s, cfg, who)
-    scorecard(s, cfg)
+    verdict(summary, rules, who)
+    scorecard(summary, rules)
 
     st.subheader("1. Is the model's confidence honest?")
     st.markdown('<p class="tw-note">Hours are grouped by the probability the model gave. If its '
@@ -329,29 +234,29 @@ with tab_bt:
                 'that outcome happens about 70% of the time. Bigger dots mean more hours.</p>',
                 unsafe_allow_html=True)
     cols = st.columns(3)
-    for col, (cls, v) in zip(cols, r["report"]["classes"].items()):
+    for col, (cls, v) in zip(cols, run["report"]["classes"].items(), strict=True):
         col.altair_chart(reliability_chart(cls, v), width="stretch")
-    freq = ", ".join(f"{c} {v:.0%}" for c, v in s["class_freq"].items())
-    picked = ", ".join(f"{c} {v:.0%}" for c, v in s["picked_freq"].items())
+    freq = ", ".join(f"{c} {v:.0%}" for c, v in summary["class_freq"].items())
+    picked = ", ".join(f"{c} {v:.0%}" for c, v in summary["picked_freq"].items())
     st.markdown(f'<p class="tw-note">What actually happened: {freq}. '
                 f'What the model rated most likely: {picked}.</p>', unsafe_allow_html=True)
 
     st.subheader("2. Would trading on it have paid?")
-    st.markdown(f'<p class="tw-note">Long when P(up) stays at or above {cfg.entry:.0%} for {cfg.persist} '
+    st.markdown(f'<p class="tw-note">Long when P(up) stays at or above {rules.entry:.0%} for {rules.persist} '
                 f'hours in a row, short on the same rule for P(down); exit when it drops below '
-                f'{cfg.exit:.0%}, then wait {cfg.cooldown} hours. Orders fill at the next hour\'s open, '
-                f'minus {cfg.cost:.2%} per round trip.</p>', unsafe_allow_html=True)
-    st.altair_chart(price_chart(r["feats"], r["trades"]), width="stretch")
-    st.altair_chart(equity_chart(r), width="stretch")
+                f'{rules.exit:.0%}, then wait {rules.cooldown} hours. Orders fill at the next hour\'s open, '
+                f'minus {rules.cost:.2%} per round trip.</p>', unsafe_allow_html=True)
+    st.altair_chart(price_chart(run["feats"], run["trades"]), width="stretch")
+    st.altair_chart(equity_chart(run), width="stretch")
 
-    if r["trades"]:
-        trade_table(r["trades"])
+    if run["trades"]:
+        trade_table(run["trades"])
     else:
         st.markdown('<p class="tw-note">No trades. The filter refused to act on this signal.</p>',
                     unsafe_allow_html=True)
-    if s["pending_orders"]:
+    if summary["pending_orders"]:
         st.markdown(f'<p class="tw-note">A signal on the last hour has not been filled yet '
-                    f'(no next bar): {s["pending_orders"]}.</p>', unsafe_allow_html=True)
+                    f'(no next bar): {summary["pending_orders"]}.</p>', unsafe_allow_html=True)
 
 with tab_live:
     st.markdown("Checks for hourly bars that have **finished** since your last check, runs them "
@@ -367,14 +272,14 @@ with tab_live:
     b1, b2, _ = st.columns([1, 1, 4])
     if b1.button("Check for new bars", type="primary"):
         try:
-            ss.poll_out = poll_step(ss.get("poll_state"), live_pred, cfg)
-            ss.poll_state = ss.poll_out["state"]
+            session.poll_out = poll_step(session.get("poll_state"), live_pred, rules)
+            session.poll_state = session.poll_out["state"]
         except Exception as e:
             st.error(f"Live check failed: {e}")
     if b2.button("Reset"):
-        ss.pop("poll_state", None)
-        ss.pop("poll_out", None)
-    out = ss.get("poll_out")
+        session.pop("poll_state", None)
+        session.pop("poll_out", None)
+    out = session.get("poll_out")
     if out:
         last = pd.Timestamp(out["last_bar"]).tz_convert(MARKET_TZ) if out["last_bar"] else None
         st.markdown(f"**{out['new_bars']} new bar{'s' if out['new_bars'] != 1 else ''}** processed. "
@@ -386,11 +291,11 @@ with tab_live:
         state = out["state"]
         m = state["machines"]
         st.markdown(f'<p class="tw-note">Long: {"in a position" if m["long"]["in_pos"] else "flat"}, '
-                    f'streak {m["long"]["streak"]}/{cfg.persist}. Short: '
+                    f'streak {m["long"]["streak"]}/{rules.persist}. Short: '
                     f'{"in a position" if m["short"]["in_pos"] else "flat"}, streak '
-                    f'{m["short"]["streak"]}/{cfg.persist}.</p>', unsafe_allow_html=True)
+                    f'{m["short"]["streak"]}/{rules.persist}.</p>', unsafe_allow_html=True)
         if out["positions"]:
-            trade_table([{**t, "pnl": capital * t["ret"]} for t in out["positions"]])
+            trade_table(apply_capital(out["positions"], capital)[0])
 
 with tab_how:
     st.markdown("""

@@ -2,6 +2,7 @@ import os
 
 import pandas as pd
 import yfinance as yf
+
 from config import TICKER
 
 MARKET_TZ = "Asia/Kolkata"
@@ -27,8 +28,8 @@ SAMPLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_d
 
 
 def load_sample(start=None, end=None):
-    """Bundled copy of NIFTY hourly bars, used when Yahoo is unreachable
-    (Yahoo often rate-limits shared cloud servers)."""
+    """Saved NIFTY hourly bars, used when Yahoo is unreachable
+    (it often rate-limits shared cloud servers)."""
     df = pd.read_csv(SAMPLE_FILE, index_col=0)
     df.index = pd.to_datetime(df.index, utc=True).tz_convert(MARKET_TZ)
     if start is not None:
@@ -42,7 +43,7 @@ def load_bars(start, end):
     """Try Yahoo first; fall back to the bundled sample. Returns (bars, source)."""
     try:
         return get_bars(start, end), "yahoo"
-    except Exception as e:                       # network error, rate limit, no data
+    except Exception as e:
         sample = load_sample(start, end)
         if len(sample) < 30:
             raise RuntimeError(f"Yahoo Finance failed ({e}) and the bundled sample has no data "
@@ -61,16 +62,14 @@ def save_sample(days=365, path=SAMPLE_FILE):
 
 
 def drop_unfinished(bars, now=None):
-    """Remove any bar whose hour has not finished yet.
+    """Remove bars whose hour has not finished yet.
 
-    Yahoo labels a bar by its START time, so the 14:15 bar is complete at 15:15.
-    Live mode must not read a half-finished bar: its 'close' is just the latest
-    tick, and since poll remembers the last bar it saw, it would never come back
-    to fix it.
+    Yahoo labels each bar by its start time, so the 14:15 bar is complete at 15:15.
+    A half-finished bar's close is just the latest price, and since the live poll
+    never revisits a bar, it has to wait until the bar is done.
 
-    Note: NIFTY's last bar of the day starts at 15:15 and the market closes at
-    15:30, so that bar is really only 15 minutes long. This rule waits until
-    16:15 to accept it, which is a little late but always safe.
+    NIFTY's last bar starts at 15:15 and the market closes at 15:30, so that bar
+    is only 15 minutes long. This rule accepts it at 16:15: late, but safe.
     """
     now = pd.Timestamp.now(tz=MARKET_TZ) if now is None else pd.Timestamp(now)
     if now.tzinfo is None:

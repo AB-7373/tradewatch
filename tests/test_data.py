@@ -1,8 +1,8 @@
 """Live poll must ignore bars whose hour is still in progress."""
 import pandas as pd
+from helpers import fake_bars
 
 from data import drop_unfinished
-from helpers import fake_bars
 
 
 def test_drop_unfinished_keeps_only_complete_bars():

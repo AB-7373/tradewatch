@@ -1,7 +1,11 @@
-import argparse, json, sys
+import argparse
+import json
+import sys
+
 import pandas as pd
-from pipeline import run_analysis, poll, summarize
-from signals import Cfg
+
+from pipeline import poll, run_analysis, summarize
+from signals import Rules
 
 
 def build_parser():
@@ -36,7 +40,7 @@ def print_report(r, s):
 
     print("\nCalibration (Brier score, lower is better; skill > 0 means better than lazy):")
     for c, v in r["report"]["classes"].items():
-        verdict = "BETTER than lazy" if v["skill"] > 0 else "WORSE than lazy"
+        verdict = "better than lazy" if v["skill"] > 0 else "worse than lazy"
         print(f"  {c:5s} brier={v['brier']:.4f}  lazy={v['lazy_brier']:.4f}  "
               f"skill={v['skill']:+.3f}  -> {verdict}")
         print("    " + v["table"].round(3).to_string(index=False).replace("\n", "\n    "))
@@ -57,14 +61,14 @@ def print_report(r, s):
 def main(argv=None):
     a = build_parser().parse_args(argv)
     try:
-        cfg = Cfg(entry=a.entry, exit=a.exit, persist=a.persist, cooldown=a.cooldown, cost=a.cost)
+        rules = Rules(entry=a.entry, exit=a.exit, persist=a.persist, cooldown=a.cooldown, cost=a.cost)
         if a.cmd == "poll":
-            print(json.dumps(poll(a.predictor, cfg), indent=2, default=str))
+            print(json.dumps(poll(a.predictor, rules), indent=2, default=str))
             return
-        r = run_analysis(a.start, a.end, a.predictor, cfg, a.capital)
+        r = run_analysis(a.start, a.end, a.predictor, rules, a.capital)
     except (ValueError, RuntimeError) as e:
         sys.exit(f"Error: {e}")
-    s = summarize(r, cfg)
+    s = summarize(r, rules)
     if a.json:
         out = {**s, "trade_list": r["trades"]}
         print(json.dumps(out, indent=2, default=str))

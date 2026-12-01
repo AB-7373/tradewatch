@@ -3,10 +3,12 @@
 usage: python compare.py START END [baseline] [jev] [--cost 0.0005]
 """
 import argparse
+
 import pandas as pd
+
 from data import get_bars
 from pipeline import run_analysis, summarize
-from signals import Cfg
+from signals import Rules
 
 PRESETS = {
     "Strict (85%, 3 bars)": dict(entry=0.85, exit=0.60, persist=3, cooldown=3),
@@ -20,8 +22,8 @@ def compare(start, end, predictors=("baseline",), cost=0.0005, capital=100000.0,
     rows = []
     for pname in predictors:
         for sname, kw in PRESETS.items():
-            cfg = Cfg(**kw, cost=cost)
-            s = summarize(run_analysis(start, end, pname, cfg, capital, bars=bars), cfg)
+            rules = Rules(**kw, cost=cost)
+            s = summarize(run_analysis(start, end, pname, rules, capital, bars=bars), rules)
             rows.append({
                 "predictor": pname,
                 "rules": sname,
