@@ -20,3 +20,13 @@ def test_drop_unfinished_boundary_and_timezones():
     assert len(drop_unfinished(bars, exactly_done)) == 1
     # Same moment expressed in UTC must give the same answer
     assert len(drop_unfinished(bars, exactly_done.tz_convert("UTC"))) == 1
+
+
+def test_save_sample_merges_with_existing_file(tmp_path):
+    from data import load_sample, save_sample
+    path = str(tmp_path / "bars.csv")
+    bars = fake_bars(30, start="2026-01-05 09:15")
+    save_sample(bars.iloc[:20], path=path)
+    save_sample(bars.iloc[10:], path=path)
+    saved = load_sample(path=path)
+    assert len(saved) == 30 and saved.index.is_monotonic_increasing

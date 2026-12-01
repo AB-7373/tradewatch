@@ -9,12 +9,11 @@ from signals import Rules
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(description="TradeWatch: shadow-test an AI's market predictions "
+    ap = argparse.ArgumentParser(description="TradeWatch: shadow-test OpenJev's market predictions "
                                              "(paper trading only).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("analyze", "poll"):
         p = sub.add_parser(name)
-        p.add_argument("--predictor", default="baseline", choices=["baseline", "jev"])
         p.add_argument("--entry", type=float, default=0.85, help="confidence needed to enter")
         p.add_argument("--exit", type=float, default=0.60, help="exit when confidence drops below")
         p.add_argument("--persist", type=int, default=3, help="strong bars in a row before entering")
@@ -30,13 +29,13 @@ def build_parser():
 
 
 def print_report(r, s):
-    print(f"\nPeriod: {s['period'][0]}  ->  {s['period'][1]}")
-    print(f"Bars graded: {s['bars_graded']}")
-    print(f"Model accuracy:          {s['accuracy']:.1%}")
+    print(f"\nOpenJev, {s['period'][0]}  ->  {s['period'][1]}")
+    print(f"Hours graded: {s['bars_graded']}")
+    print(f"OpenJev accuracy:        {s['accuracy']:.1%}")
     print(f"Always guess '{s['majority_class']}':     {s['majority_accuracy']:.1%}   "
           f"<- the fair bar to beat (random among 3 = 33% only if outcomes were equally common)")
     print("What really happened:    " + "  ".join(f"{c} {v:.0%}" for c, v in s["class_freq"].items()))
-    print("What the model picked:   " + "  ".join(f"{c} {v:.0%}" for c, v in s["picked_freq"].items()))
+    print("What OpenJev picked:     " + "  ".join(f"{c} {v:.0%}" for c, v in s["picked_freq"].items()))
 
     print("\nCalibration (Brier score, lower is better; skill > 0 means better than lazy):")
     for c, v in r["report"]["classes"].items():
@@ -63,15 +62,14 @@ def main(argv=None):
     try:
         rules = Rules(entry=a.entry, exit=a.exit, persist=a.persist, cooldown=a.cooldown, cost=a.cost)
         if a.cmd == "poll":
-            print(json.dumps(poll(a.predictor, rules), indent=2, default=str))
+            print(json.dumps(poll(rules), indent=2, default=str))
             return
-        r = run_analysis(a.start, a.end, a.predictor, rules, a.capital)
+        r = run_analysis(a.start, a.end, rules, a.capital)
     except (ValueError, RuntimeError) as e:
         sys.exit(f"Error: {e}")
     s = summarize(r, rules)
     if a.json:
-        out = {**s, "trade_list": r["trades"]}
-        print(json.dumps(out, indent=2, default=str))
+        print(json.dumps({**s, "trade_list": r["trades"]}, indent=2, default=str))
     else:
         print_report(r, s)
 

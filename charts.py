@@ -19,12 +19,12 @@ def reliability_chart(cls, v):
         strokeDash=[4, 4], color=MUTED, strokeWidth=1).encode(x="x:Q", y="y:Q")
     ax = dict(scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%", tickCount=5, gridColor=GRID))
     base = alt.Chart(t).encode(
-        x=alt.X("avg_predicted:Q", title="Model said", **ax),
+        x=alt.X("avg_predicted:Q", title="OpenJev said", **ax),
         y=alt.Y("actual_freq:Q", title="Actually happened", **ax))
     line = base.mark_line(color=INK, strokeWidth=1.4)
     dots = base.mark_circle(color=INK, opacity=0.9).encode(
         size=alt.Size("count:Q", scale=alt.Scale(range=[25, 420]), legend=None),
-        tooltip=[alt.Tooltip("avg_predicted:Q", title="model said", format=".0%"),
+        tooltip=[alt.Tooltip("avg_predicted:Q", title="OpenJev said", format=".0%"),
                  alt.Tooltip("actual_freq:Q", title="happened", format=".0%"),
                  alt.Tooltip("count:Q", title="bars")])
     title = alt.TitleParams(cls.capitalize(), subtitle=f"Brier skill {v['skill']:+.2f}",

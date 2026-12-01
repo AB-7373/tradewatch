@@ -7,18 +7,16 @@ import config
 from calibration import calibration_report, make_labels
 from data import MARKET_TZ, drop_unfinished, get_bars
 from features import add_features
-from predictor import BaselinePredictor, JevPredictor
+from predictor import OpenJevPredictor
 from signals import Rules, Runner
 from trades import apply_capital
 
 
-def build_predictor(name):
-    return JevPredictor() if name == "jev" else BaselinePredictor()
-
-
 def predict_frame(feats, predictor):
-    rows = [predictor.predict(ts, row) for ts, row in feats.iterrows()]
-    predictor.flush()
+    try:
+        rows = [predictor.predict(ts, row) for ts, row in feats.iterrows()]
+    finally:
+        predictor.flush()                   # keep every answer received, even after an error
     return pd.DataFrame(rows, index=feats.index)
 
 
@@ -31,12 +29,26 @@ def replay(runner, feats, preds):
     return runner
 
 
-def run_analysis(start, end, predictor_name="baseline", rules=None, capital=100000.0, bars=None):
-    """Backtest. Pass `bars` to reuse already-downloaded prices."""
+def with_warmup(start):
+    """Start date moved a week earlier, so the 20-hour features are ready on `start`."""
+    return (pd.Timestamp(str(start)) - pd.Timedelta(days=7)).date()
+
+
+def run_analysis(start, end, rules=None, capital=100000.0, bars=None, predictor=None):
+    """Backtest OpenJev from `start` to `end` (exclusive). Pass `bars` to reuse
+    already-downloaded prices; with start=None every bar after the warm-up is used."""
     rules = rules or Rules()
-    bars = get_bars(start, end) if bars is None else bars
+    bars = get_bars(with_warmup(start), end) if bars is None else bars
     feats = add_features(bars)
-    preds = predict_frame(feats, build_predictor(predictor_name))
+    if start is not None:
+        feats = feats[feats.index >= pd.Timestamp(str(start), tz=MARKET_TZ)]
+    predictor = predictor or OpenJevPredictor()
+    if not config.API_KEY and hasattr(predictor, "saved_range") and predictor.saved_range():
+        lo, hi = predictor.saved_range()            # no key: only the hours with saved answers
+        feats = feats[(feats.index >= lo) & (feats.index <= hi)]
+    if feats.empty:
+        raise RuntimeError("No hours to grade in this range.")
+    preds = predict_frame(feats, predictor)
     labels = make_labels(feats["close"], config.HORIZON, config.FLAT_BAND)
     report = calibration_report(preds, labels)
 
@@ -95,7 +107,7 @@ def summarize(r, rules):
     }
 
 
-def poll_step(state, predictor_name="baseline", rules=None):
+def poll_step(state, rules=None, predictor=None):
     """One live check from the saved state (None on the first run).
     Processes only the finished bars that arrived since the last check."""
     rules = rules or Rules()
@@ -111,21 +123,21 @@ def poll_step(state, predictor_name="baseline", rules=None):
     if feats.empty:
         return {"new_bars": 0, "last_bar": runner.last_ts,
                 "positions": runner.all_trades(), "state": runner.to_dict()}
-    preds = predict_frame(feats, build_predictor(predictor_name))
+    preds = predict_frame(feats, predictor or OpenJevPredictor())
     replay(runner, feats, preds)
     return {"new_bars": len(feats), "last_bar": runner.last_ts,
             "last_probs": {k: round(float(v), 4) for k, v in preds.iloc[-1].items()},
             "positions": runner.all_trades(), "state": runner.to_dict()}
 
 
-def poll(predictor_name="baseline", rules=None, state_file=None):
+def poll(rules=None, state_file=None, predictor=None):
     """Live check for the CLI. The state is saved in state.json between runs."""
     state_file = state_file or config.STATE_FILE
     state = None
     if os.path.exists(state_file):
         with open(state_file) as f:
             state = json.load(f)
-    out = poll_step(state, predictor_name, rules)
+    out = poll_step(state, rules, predictor)
     if out["new_bars"]:
         with open(state_file, "w") as f:
             json.dump(out["state"], f, indent=2)
