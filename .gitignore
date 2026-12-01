@@ -7,9 +7,4 @@ __pycache__/
 .streamlit/secrets.toml
 comparison.csv
 
-
-# Personal notes and editor/assistant settings (kept locally, not published)
-CLAUDE.md
-context.md
 notes/
-.claude/
