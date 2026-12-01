@@ -8,14 +8,14 @@ import streamlit as st
 import config
 from charts import equity_chart, price_chart, reliability_chart
 from compare import PRESETS
-from data import MARKET_TZ, load_bars
+from data import MARKET_TZ, load_bars, load_sample
 from features import add_features
-from pipeline import build_predictor, poll_step, run_analysis, summarize
+from pipeline import poll_step, run_analysis, summarize
+from predictor import OpenJevPredictor
 from signals import Rules
 from trades import apply_capital
 
 HERE = Path(__file__).parent
-JEV_WINDOW = (dt.date(2026, 9, 14), dt.date(2026, 10, 7))   # dates with saved OpenJev answers
 MAX_NEW_CALLS = 300
 
 st.set_page_config(page_title="TradeWatch", layout="wide")
@@ -43,15 +43,21 @@ def pct(x, signed=False):
     return "–" if x is None else (f"{x:+.2%}" if signed else f"{x:.1%}")
 
 
-@st.cache_data(ttl=3600, show_spinner="Downloading hourly prices…")
+@st.cache_data(ttl=3600, show_spinner="Loading hourly prices…")
 def fetch_bars(start, end):
+    """Use the saved prices when they cover the range (same Yahoo data, no download),
+    otherwise download from Yahoo."""
+    saved = load_sample()
+    if saved.index[0].date() <= dt.date.fromisoformat(start) and \
+            saved.index[-1].date() >= dt.date.fromisoformat(end) - dt.timedelta(days=1):
+        return load_sample(start, end), "saved"
     return load_bars(start, end)
 
 
-@st.cache_data(show_spinner="Replaying bars one at a time…", max_entries=50)
-def backtest(bars, predictor, rule_values, capital):
+@st.cache_data(show_spinner="Replaying OpenJev's answers one hour at a time…", max_entries=50)
+def backtest(bars, start, rule_values, capital, answers_version):
     rules = Rules(**rule_values)
-    run = run_analysis(None, None, predictor, rules, capital, bars=bars)
+    run = run_analysis(start, None, rules, capital, bars=bars)
     return run, summarize(run, rules)
 
 
@@ -60,7 +66,7 @@ def verdict(summary, rules, who):
     beats = sum(v["skill"] > 0 for v in summary["brier"].values())
     gap = acc - maj
     if beats == 0 and gap <= 0.02:
-        head = "No evidence this model's confidence can be trusted"
+        head = "No evidence OpenJev's confidence can be trusted"
     elif beats == 3 and gap > 0.02:
         head = "Some evidence of skill, worth a longer test"
     else:
@@ -74,7 +80,7 @@ def verdict(summary, rules, who):
     ]
     n = summary["trades"]
     if n == 0:
-        lines.append(f"The rules never fired: the model was never at least {rules.entry:.0%} sure for "
+        lines.append(f"The rules never fired: OpenJev was never at least {rules.entry:.0%} sure for "
                      f"{rules.persist} hours in a row. Declining to trade is the system working as intended.")
     else:
         lines.append(f"Trading on it took {n} paper trade{'s' if n != 1 else ''} ({summary['wins']} won) and "
@@ -125,8 +131,15 @@ def trade_table(trades):
 
 session = st.session_state
 today = pd.Timestamp.now(tz=MARKET_TZ).date()
-session.setdefault("start", today - dt.timedelta(days=90))
-session.setdefault("end", today)
+jev = OpenJevPredictor()
+saved = jev.saved_range()
+answers_version = Path(config.ANSWERS_FILE).stat().st_mtime if saved else 0
+if saved:
+    first_saved, last_saved = saved[0].date(), saved[1].date()
+else:
+    first_saved, last_saved = today - dt.timedelta(days=30), today
+session.setdefault("start", first_saved)
+session.setdefault("end", last_saved)
 for k, v in next(iter(PRESETS.values())).items():
     session.setdefault(k, v)
 
@@ -137,22 +150,30 @@ def apply_preset():
             session[k] = v
 
 
-def use_jev_window():
-    session.start, session.end = JEV_WINDOW
+def use_all_saved():
+    session.start, session.end = first_saved, last_saved
 
 
 with st.sidebar:
-    st.markdown("#### Data")
-    predictor = st.radio("Predictor", ["baseline", "jev"], horizontal=True,
-                         format_func={"baseline": "Baseline formula", "jev": "OpenJev"}.get,
-                         help="Baseline: a one-line trend formula, free. OpenJev: an AI model "
-                              "via api.codiv.ai (each new hour is one API call).")
+    can_spend = False
+    if config.API_KEY:
+        if PASSCODE is None:
+            can_spend = True
+        else:
+            can_spend = st.text_input("Passcode for new OpenJev calls", type="password") == PASSCODE
+
+    st.markdown("#### Hours to test")
+    lo = today - dt.timedelta(days=725) if can_spend else first_saved
+    hi = today if can_spend else last_saved
+    session.start = min(max(session.start, lo), hi)
+    session.end = min(max(session.end, lo), hi)
     c1, c2 = st.columns(2)
-    start = c1.date_input("From", key="start", min_value=today - dt.timedelta(days=725), max_value=today)
-    end = c2.date_input("To", key="end", min_value=today - dt.timedelta(days=725), max_value=today)
-    if predictor == "jev":
-        st.button("Use the bundled OpenJev window", on_click=use_jev_window,
-                  help=f"{JEV_WINDOW[0]:%d %b} – {JEV_WINDOW[1]:%d %b %Y}: answers are saved, no API calls.")
+    start = c1.date_input("From", key="start", min_value=lo, max_value=hi)
+    end = c2.date_input("To", key="end", min_value=lo, max_value=hi)
+    if saved:
+        st.caption(f"Saved OpenJev answers: {first_saved:%d %b %Y} – {last_saved:%d %b %Y}, "
+                   f"{len(jev.cache):,} hours.")
+        st.button("Use every saved hour", on_click=use_all_saved)
     capital = st.number_input("Starting capital (₹)", value=100000.0, step=10000.0, format="%.0f")
 
     st.markdown("#### Rules")
@@ -164,18 +185,11 @@ with st.sidebar:
     cost_pct = st.number_input("Cost per round trip (%)", value=0.05, min_value=0.0, max_value=1.0,
                                step=0.01, format="%.2f", help="Brokerage and slippage, paid once per trade.")
 
-    can_spend = False
-    if predictor == "jev" and config.API_KEY:
-        if PASSCODE is None:
-            can_spend = True
-        else:
-            can_spend = st.text_input("Passcode for new API calls", type="password") == PASSCODE
-
 st.title("TradeWatch")
-st.markdown('<p class="tw-lede">A shadow test for AI market predictions. It replays hourly NIFTY 50 '
-            'prices one bar at a time, asks a model how likely the next three hours are to go up, down '
-            'or stay flat, grades those odds against what really happened, and paper-trades them '
-            'under strict entry and exit rules. No real orders are ever placed.</p>',
+st.markdown('<p class="tw-lede">A shadow test of OpenJev\'s market predictions. It replays hourly '
+            'NIFTY 50 prices one bar at a time, asks OpenJev how likely the next three hours are to go '
+            'up, down or stay flat, grades those odds against what really happened, and paper-trades '
+            'them under strict entry and exit rules. No real orders are ever placed.</p>',
             unsafe_allow_html=True)
 
 try:
@@ -192,44 +206,50 @@ with tab_bt:
         st.error("“From” must be before “To”.")
         st.stop()
     try:
-        bars, source = fetch_bars(str(start), str(end + dt.timedelta(days=1)))
+        bars, source = fetch_bars(str(start - dt.timedelta(days=7)), str(end + dt.timedelta(days=1)))
     except RuntimeError as e:
         st.error(str(e))
         st.stop()
     if source == "sample":
-        st.markdown(f'<p class="tw-note">Yahoo Finance did not respond, so this uses the price sample '
-                    f'bundled with the app ({bars.index[0]:%d %b %Y} – {bars.index[-1]:%d %b %Y}).</p>',
+        st.markdown(f'<p class="tw-note">Yahoo Finance did not respond, so this uses the saved prices '
+                    f'({bars.index[0]:%d %b %Y} – {bars.index[-1]:%d %b %Y}).</p>',
                     unsafe_allow_html=True)
     if len(bars) < 30:
         st.error("Not enough hourly bars in this range. Pick at least a week of trading days.")
         st.stop()
 
-    if predictor == "jev":
-        need = build_predictor("jev").missing(add_features(bars))
-        if need and not can_spend:
-            st.info(f"OpenJev has not been asked about {need} of the hours in this range, and this "
-                    f"copy of the app is not allowed to spend API calls. Use the bundled window "
-                    f"({JEV_WINDOW[0]:%d %b} – {JEV_WINDOW[1]:%d %b %Y}) from the sidebar.")
-            st.stop()
-        if need > MAX_NEW_CALLS:
-            st.warning(f"This range needs {need} new API calls. Please pick a shorter range "
-                       f"(at most {MAX_NEW_CALLS}).")
-            st.stop()
-        if need and not st.checkbox(f"Allow {need} new OpenJev API calls (uses free-tier tokens)"):
-            st.stop()
+    # Grade from the first hour of `start` (or the first saved answer, if that is later)
+    # up to the last saved answer, unless new API calls are allowed.
+    start_ts = pd.Timestamp(start, tz=MARKET_TZ)
+    if saved and not can_spend:
+        start_ts = max(start_ts, saved[0])
+        bars = bars[bars.index <= saved[1]]
+    graded = add_features(bars)
+    graded = graded[graded.index >= start_ts]
+    need = jev.missing(graded)
+    if need and not can_spend:
+        st.info(f"OpenJev has not been asked about {need} of the hours in this range yet, and this "
+                f"copy of the app cannot make new API calls. Pick dates between {first_saved:%d %b %Y} "
+                f"and {last_saved:%d %b %Y}.")
+        st.stop()
+    if need > MAX_NEW_CALLS:
+        st.warning(f"This range needs {need} new API calls. Pick a shorter range (at most "
+                   f"{MAX_NEW_CALLS}), or run collect.py from the command line for big ranges.")
+        st.stop()
+    if need and not st.checkbox(f"Allow {need} new OpenJev API calls"):
+        st.stop()
 
     try:
-        run, summary = backtest(bars, predictor, rules.__dict__, capital)
+        run, summary = backtest(bars, str(start_ts), rules.__dict__, capital, answers_version)
     except Exception as e:                                  # API errors, parsing errors
         st.error(f"The run failed: {e}")
         st.stop()
 
-    who = "the baseline formula" if predictor == "baseline" else "OpenJev"
-    verdict(summary, rules, who)
+    verdict(summary, rules, "OpenJev")
     scorecard(summary, rules)
 
-    st.subheader("1. Is the model's confidence honest?")
-    st.markdown('<p class="tw-note">Hours are grouped by the probability the model gave. If its '
+    st.subheader("1. Is OpenJev's confidence honest?")
+    st.markdown('<p class="tw-note">Hours are grouped by the probability OpenJev gave. If its '
                 'confidence were honest, the dots would sit on the dashed line: when it says 70%, '
                 'that outcome happens about 70% of the time. Bigger dots mean more hours.</p>',
                 unsafe_allow_html=True)
@@ -239,7 +259,7 @@ with tab_bt:
     freq = ", ".join(f"{c} {v:.0%}" for c, v in summary["class_freq"].items())
     picked = ", ".join(f"{c} {v:.0%}" for c, v in summary["picked_freq"].items())
     st.markdown(f'<p class="tw-note">What actually happened: {freq}. '
-                f'What the model rated most likely: {picked}.</p>', unsafe_allow_html=True)
+                f'What OpenJev rated most likely: {picked}.</p>', unsafe_allow_html=True)
 
     st.subheader("2. Would trading on it have paid?")
     st.markdown(f'<p class="tw-note">Long when P(up) stays at or above {rules.entry:.0%} for {rules.persist} '
@@ -265,14 +285,13 @@ with tab_live:
     st.markdown('<p class="tw-note">Your position is remembered for this browser session only. '
                 'The command line version (<code>python cli.py poll</code>) saves it to state.json.</p>',
                 unsafe_allow_html=True)
-    live_pred = predictor if (predictor == "baseline" or can_spend) else "baseline"
-    if live_pred != predictor:
-        st.markdown('<p class="tw-note">Live checks use the baseline formula here, because new OpenJev '
-                    'calls are not enabled for this copy of the app.</p>', unsafe_allow_html=True)
+    if not can_spend:
+        st.info("A live check asks OpenJev about the newest hours, which needs an API key. "
+                "This copy of the app can only replay saved answers.")
     b1, b2, _ = st.columns([1, 1, 4])
-    if b1.button("Check for new bars", type="primary"):
+    if b1.button("Check for new bars", type="primary", disabled=not can_spend):
         try:
-            session.poll_out = poll_step(session.get("poll_state"), live_pred, rules)
+            session.poll_out = poll_step(session.get("poll_state"), rules)
             session.poll_state = session.poll_out["state"]
         except Exception as e:
             st.error(f"Live check failed: {e}")
@@ -286,7 +305,7 @@ with tab_live:
                     f"Latest finished bar: {last:%a %d %b, %H:%M} IST." if last else "No bars yet.")
         if "last_probs" in out:
             p = out["last_probs"]
-            st.markdown(f"Model's latest odds for the next 3 hours: up **{p['p_up']:.0%}**, "
+            st.markdown(f"OpenJev's latest odds for the next 3 hours: up **{p['p_up']:.0%}**, "
                         f"down **{p['p_down']:.0%}**, flat **{p['p_flat']:.0%}**.")
         state = out["state"]
         m = state["machines"]
@@ -306,11 +325,12 @@ trading bot.
 
 #### How a run works
 1. **Prices.** Hourly NIFTY 50 bars from Yahoo Finance (about the last two years are available).
-2. **What the model sees.** Only past numbers: the last 1, 5 and 20 hour returns, recent volatility,
+2. **What OpenJev sees.** Only past numbers: the last 1, 5 and 20 hour returns, recent volatility,
    and how far the price is from its 20-hour average. No dates and no index name, so a language model
    cannot recall what happened next from news it may have read.
 3. **The question asked.** Over the next 3 hours, will the index rise more than 0.1%, fall more than
-   0.1%, or stay in between? The model answers with three probabilities.
+   0.1%, or stay in between? OpenJev answers with three probabilities. Every answer is saved, so
+   each hour is only paid for once and this page can replay them without an API key.
 4. **Grading.** The **Brier score** is a report card for probabilities (lower is better). It is
    compared with a lazy forecaster who always says the average. **Skill above 0** means better than lazy.
 5. **Rules.** Enter only after the probability stays high for several hours in a row (the
@@ -320,7 +340,7 @@ trading bot.
    are compounded in rupees.
 
 #### Being honest about the limits
-- A few hundred hours and a handful of trades are a demonstration, not proof.
+- The result is only as strong as the number of hours tested; a handful of trades proves little.
 - One flat cost per trade. Real orders also face spread and slippage.
 - NIFTY itself cannot be bought directly. The P&L assumes an instrument that tracks it and can be
   shorted freely. Long and short trades share one compounded account.

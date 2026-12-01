@@ -3,51 +3,27 @@ import json
 import os
 import time
 
-import numpy as np
+import pandas as pd
 import requests
 
 import config
 from features import describe
 
-# OpenJev answers saved from a real run, so the demo can show them without an API key.
-SNAPSHOT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "sample_data", "jev_answers.json")
 
+class OpenJevPredictor:
+    """Asks OpenJev for P(up), P(down) and P(flat) for each bar.
 
-class BaselinePredictor:
-    """A simple trend formula that needs no API key.
-
-    It measures how far the price is from its 20-hour average in units of
-    volatility, and leans up above the average and down below it. It never
-    rates "flat" as the most likely outcome.
+    Every answer is saved in sample_data/jev_answers.json, so a bar is only ever
+    paid for once and the dashboard can replay results without an API key.
     """
-    name = "baseline"
 
-    def predict(self, ts, row):
-        z = row.trend / (row.vol_20h * np.sqrt(20) + 1e-9)
-        logits = np.array([z, -z, 0.0])
-        p = np.exp(logits - logits.max())
-        p /= p.sum()
-        return {"p_up": float(p[0]), "p_down": float(p[1]), "p_flat": float(p[2])}
-
-    def missing(self, feats):
-        return 0
-
-    def flush(self):
-        pass
-
-
-class JevPredictor:
-    """Asks OpenJev for probabilities. Answers are cached on disk, so repeat runs are free."""
-    name = "jev"
-
-    def __init__(self):
+    def __init__(self, path=None):
+        self.path = path or config.ANSWERS_FILE
         self.cache = {}
         self.new_calls = 0
-        for path in (SNAPSHOT_FILE, config.CACHE_FILE):     # local cache wins
-            if os.path.exists(path):
-                with open(path) as f:
-                    self.cache.update(json.load(f))
+        if os.path.exists(self.path):
+            with open(self.path) as f:
+                self.cache = json.load(f)
 
     @staticmethod
     def key(ts, row):
@@ -56,13 +32,19 @@ class JevPredictor:
         return f"{config.MODEL}|{ts}|{config.HORIZON}|{config.FLAT_BAND}|{digest}"
 
     def missing(self, feats):
-        """How many bars are not cached yet and would need an API call."""
+        """How many bars have no saved answer yet and would need an API call."""
         return sum(self.key(ts, row) not in self.cache for ts, row in feats.iterrows())
+
+    def saved_range(self):
+        """First and last bar time with a saved answer for the current model, or None."""
+        times = [pd.Timestamp(k.split("|")[1]) for k in self.cache
+                 if k.startswith(f"{config.MODEL}|")]
+        return (min(times), max(times)) if times else None
 
     def _ask(self, state):
         if not config.API_KEY:
-            raise RuntimeError("No OpenJev API key set (TYPESAFE_API_KEY), and these bars "
-                               "are not in the cache.")
+            raise RuntimeError("Some of these hours have no saved OpenJev answer, and no API key "
+                               "is set (TYPESAFE_API_KEY in .streamlit/secrets.toml).")
         h, b = config.HORIZON, config.FLAT_BAND * 100
         body = {
             "model": config.MODEL,
@@ -77,20 +59,24 @@ class JevPredictor:
                 }}},
         }
         headers = {"Authorization": f"Bearer {config.API_KEY}"}
-        for attempt in range(4):
-            r = requests.post(f"{config.BASE_URL}/v1/systemone", json=body,
-                              headers=headers, timeout=60)
-            if r.status_code in (429, 529):      # rate-limited or busy, try again shortly
-                time.sleep(2 * (attempt + 1))
+        for attempt in range(6):
+            try:
+                r = requests.post(f"{config.BASE_URL}/v1/systemone", json=body,
+                                  headers=headers, timeout=60)
+            except requests.RequestException:
+                time.sleep(5 * (attempt + 1))         # network hiccup, try again
+                continue
+            if r.status_code in (429, 500, 502, 503, 529):   # busy or rate-limited
+                time.sleep(5 * (attempt + 1))
                 continue
             r.raise_for_status()
             return r.json()
-        raise RuntimeError("Model API kept returning busy/rate-limit errors.")
+        raise RuntimeError("OpenJev kept failing or returning busy errors. Try again later; "
+                           "answers received so far are saved.")
 
     @staticmethod
     def _parse(resp):
-        ans = resp["answers"]["direction"]
-        probs = ans["probabilities"]
+        probs = resp["answers"]["direction"]["probabilities"]
         if isinstance(probs, list):                # in the order up, down, flat
             probs = dict(zip(config.CLASSES, probs, strict=True))
         return {f"p_{c}": float(probs.get(c, 0.0)) for c in config.CLASSES}
@@ -106,5 +92,8 @@ class JevPredictor:
 
     def flush(self):
         if self.new_calls:
-            with open(config.CACHE_FILE, "w") as f:
-                json.dump(self.cache, f)
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.cache, f, indent=0, sort_keys=True)
+            os.replace(tmp, self.path)             # never leave a half-written file

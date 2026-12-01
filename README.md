@@ -1,6 +1,8 @@
 # TradeWatch
 
-TradeWatch checks whether an AI model's market predictions can be trusted before anyone puts money behind them. It replays hourly NIFTY 50 prices one bar at a time, asks a model how likely the next three hours are to go up, down or stay flat, grades those probabilities against what actually happened, and paper-trades them with a fixed set of entry and exit rules. It never places a real order.
+TradeWatch tests whether OpenJev's market predictions can be trusted before anyone puts money behind them. It replays hourly NIFTY 50 prices one bar at a time, asks OpenJev how likely the next three hours are to go up, down or stay flat, grades those probabilities against what actually happened, and paper-trades them with a fixed set of entry and exit rules. It never places a real order.
+
+OpenJev is an open-source server that copies the API of Jev, TypeSafe's market model, and is hosted at api.codiv.ai.
 
 Live demo: https://tradewatch-mock.streamlit.app/ · Write-up: [REPORT.md](REPORT.md) · Original concept: [docs/concept-overview.pdf](docs/concept-overview.pdf)
 
@@ -8,19 +10,13 @@ Live demo: https://tradewatch-mock.streamlit.app/ · Write-up: [REPORT.md](REPOR
 
 ## Results so far
 
-Neither predictor has shown that its confidence means anything yet.
-
-OpenJev was tested on 89 graded hours (17 Sep – 7 Oct 2026). It got 39.3% of the outcomes right, while simply guessing "down" every time would have got 41.6%. Its probabilities were also worse than a lazy forecast that always predicts the average.
-
-The baseline formula was tested on 411 graded hours (Aug – Nov 2026). It got 42.3% right against 41.1% for always guessing "up", and it was also worse than the lazy forecast on all three outcomes.
-
-With the strict settings, the rules never traded the baseline at all, which is the behaviour you want from a model with no proven skill. The full numbers are in [REPORT.md](REPORT.md).
+On 89 graded hours (17 Sep – 7 Oct 2026), OpenJev got 39.3% of the outcomes right, while simply guessing "down" every time would have got 41.6%. Its probabilities were worse than a lazy forecast that always predicts the average, on all three outcomes. It was often 85–95% sure and right about as often as a coin flip. At strict settings it made two small losing paper trades. The full numbers are in [REPORT.md](REPORT.md).
 
 ## How it works
 
 1. `data.py` downloads hourly NIFTY 50 bars from Yahoo Finance. If Yahoo is unreachable, the app uses a one-year sample saved in `sample_data/`.
 2. `features.py` turns each bar into a few numbers computed only from the past: the 1, 5 and 20 hour returns, recent volatility, and the price relative to its 20-hour average. The text sent to the model leaves out the date and the index name, so a language model can't recall what happened next from the news.
-3. `predictor.py` has two predictors. `baseline` is a one-line trend formula that needs no key. `jev` calls OpenJev through api.codiv.ai and caches every answer on disk.
+3. `predictor.py` asks OpenJev through api.codiv.ai and saves every answer in `sample_data/jev_answers.json`. Each hour is only paid for once, and the dashboard can replay the saved answers without an API key. `collect.py` fills that file for a whole date range.
 4. `calibration.py` grades the probabilities. An outcome counts as up or down if the price moves more than 0.1% over the next 3 bars, and flat otherwise. The report shows accuracy next to the "always guess the most common outcome" accuracy, the Brier score for each outcome (a score for probability forecasts where lower is better), and reliability tables that show whether "70% sure" comes true about 70% of the time.
 5. `signals.py` holds the trading rules. Longs follow P(up) and shorts follow P(down). A position opens only after the probability stays above the entry line for several bars in a row, closes only when it falls below a lower exit line, and is followed by a short cooldown.
 6. A decision made on bar *t* uses that bar's close, so the order fills at the open of bar *t+1*. A signal on the very last bar stays pending.
@@ -38,31 +34,32 @@ source venv/bin/activate          # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-OpenJev is optional and uses free-tier API tokens. To enable it:
+Everything works on the saved answers without a key. To ask OpenJev about new hours, put your key in `.streamlit/secrets.toml` (git-ignored); the dashboard and the command-line tools both read it from there:
 
-```bash
-export TYPESAFE_BASE_URL="https://api.codiv.ai"
-export TYPESAFE_API_KEY="sk-codiv-..."      # never commit this
+```toml
+TYPESAFE_API_KEY = "sk-codiv-..."
+TYPESAFE_BASE_URL = "https://api.codiv.ai"
 ```
 
 ## Usage
 
 ```bash
-# Backtest with the baseline predictor (the end date is exclusive)
-python cli.py analyze --start 2026-08-11 --end 2026-11-11
+# Ask OpenJev about every hour Yahoo has (about 2 years). Resumable: stop with Ctrl+C,
+# run again to continue. Try --limit 20 first to check the cost per call.
+python collect.py --limit 20
+python collect.py
+
+# Backtest on saved answers (the end date is exclusive)
+python cli.py analyze --start 2026-09-17 --end 2026-10-08
 
 # Looser rules, a different cost, or JSON output
-python cli.py analyze --start 2026-08-11 --end 2026-11-11 --entry 0.55 --persist 2 --exit 0.45
-python cli.py analyze --start 2026-08-11 --end 2026-11-11 --cost 0.001 --json
-
-# OpenJev on the window with saved answers (no API calls)
-python cli.py analyze --start 2026-09-14 --end 2026-10-08 --predictor jev
+python cli.py analyze --start 2026-09-17 --end 2026-10-08 --entry 0.55 --persist 2 --exit 0.45
+python cli.py analyze --start 2026-09-17 --end 2026-10-08 --cost 0.001 --json
 
 # Strict, Medium and Loose rules side by side, against buy-and-hold
-python compare.py 2026-08-11 2026-11-11 baseline
-python compare.py 2026-09-14 2026-10-08 baseline jev
+python compare.py 2026-09-17 2026-10-08
 
-# Live check: processes only new, finished hourly bars and keeps its state in state.json
+# Live check: asks OpenJev about new, finished hourly bars; state kept in state.json
 python cli.py poll
 
 # Dashboard
@@ -74,7 +71,7 @@ pytest
 
 ## Deployment
 
-The dashboard runs on Streamlit Community Cloud from `app.py` on the `main` branch. Without an API key it uses the baseline formula, and OpenJev results come from the saved window, so visitors can't spend API tokens. To allow new OpenJev calls, add these under Settings → Secrets:
+The dashboard runs on Streamlit Community Cloud from `app.py` on the `main` branch. Without an API key it replays the saved OpenJev answers only, so visitors can't spend your tokens. To allow new OpenJev calls there, add these under Settings → Secrets:
 
 ```toml
 TYPESAFE_API_KEY = "sk-codiv-..."
@@ -88,7 +85,8 @@ JEV_PASSCODE = "something-only-you-know"   # new calls then require this passcod
 config.py       ticker, horizon (3 bars), flat band (0.1%), API settings
 data.py         Yahoo download, sample fallback, dropping unfinished bars
 features.py     past-only features and the text sent to the model
-predictor.py    baseline formula and the cached OpenJev client
+predictor.py    OpenJev client with saved answers
+collect.py      asks OpenJev about every hour in a date range
 calibration.py  labels, accuracy, Brier score and skill
 signals.py      Rules, StateMachine and Runner (next-bar-open fills)
 trades.py       trade returns and compounding
@@ -97,7 +95,7 @@ cli.py          command line (analyze, poll, --json)
 compare.py      Strict / Medium / Loose against buy-and-hold
 app.py          Streamlit dashboard (charts in charts.py, styling in style.css)
 tests/          offline test suite
-sample_data/    one year of NIFTY hourly bars and the saved OpenJev answers
+sample_data/    saved NIFTY hourly prices and OpenJev answers
 ```
 
 ## Limitations

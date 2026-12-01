@@ -27,10 +27,10 @@ def get_bars(start, end, ticker=TICKER):
 SAMPLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data", "nifty_1h.csv")
 
 
-def load_sample(start=None, end=None):
+def load_sample(start=None, end=None, path=SAMPLE_FILE):
     """Saved NIFTY hourly bars, used when Yahoo is unreachable
     (it often rate-limits shared cloud servers)."""
-    df = pd.read_csv(SAMPLE_FILE, index_col=0)
+    df = pd.read_csv(path, index_col=0)
     df.index = pd.to_datetime(df.index, utc=True).tz_convert(MARKET_TZ)
     if start is not None:
         df = df[df.index >= pd.Timestamp(str(start), tz=MARKET_TZ)]
@@ -51,13 +51,15 @@ def load_bars(start, end):
         return sample, "sample"
 
 
-def save_sample(days=365, path=SAMPLE_FILE):
-    """Refresh the bundled sample:  python -c "import data; data.save_sample()" """
-    today = pd.Timestamp.now(tz=MARKET_TZ).normalize()
-    bars = drop_unfinished(get_bars((today - pd.Timedelta(days=days)).date(),
-                                    (today + pd.Timedelta(days=1)).date()))
+def save_sample(bars, path=SAMPLE_FILE):
+    """Add finished bars to the saved price file (used by collect.py), so the
+    dashboard can replay every hour that has a saved OpenJev answer."""
+    bars = drop_unfinished(bars)[["Open", "High", "Low", "Close"]].round(2)
+    if os.path.exists(path):
+        bars = pd.concat([load_sample(path=path), bars])
+        bars = bars[~bars.index.duplicated(keep="last")].sort_index()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    bars.round(2).to_csv(path)
+    bars.to_csv(path)
     return len(bars)
 
 
