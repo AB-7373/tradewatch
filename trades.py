@@ -1,20 +1,19 @@
 def close_trade(o, ts, price, cost, status):
-    """Turn an open position into a finished trade with a % return.
+    """Close a position at `price` and work out its return after costs.
 
-    long : bought at entry, sold at price  -> price / entry - 1
-    short: sold at entry, bought back at price -> 1 - price / entry
-           (e.g. short at 100, price doubles to 200 -> -100%, you lost your stake)
+    long:  price / entry - 1
+    short: 1 - price / entry  (short at 100, price goes to 200 -> -100%)
     """
     entry = o["entry_price"]
     ret = price / entry - 1 if o["side"] == "long" else 1 - price / entry
-    ret -= cost                                   # round-trip trading costs (brokerage, slippage)
+    ret -= cost
     return {**o, "exit_time": str(ts), "exit_price": float(price),
             "ret": ret, "status": status}
 
 
 def apply_capital(trades, capital):
-    """Compound the account through trades in order of exit time.
-    Simplification: long and short trades are chained as if capital is fully reused."""
+    """Compound the account through the trades in order of exit time.
+    Long and short trades share one account, each using the full balance."""
     equity = capital
     out = sorted(trades, key=lambda t: t["exit_time"])
     for t in out:

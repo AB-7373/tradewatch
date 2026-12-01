@@ -1,9 +1,9 @@
 """No-lookahead features, an anonymous prompt, and a prompt-aware cache."""
 import pandas as pd
+from helpers import fake_bars
 
 import config
 from features import add_features, describe
-from helpers import fake_bars
 from predictor import BaselinePredictor, JevPredictor
 
 

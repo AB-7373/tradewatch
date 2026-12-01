@@ -3,12 +3,12 @@ import json
 
 import pandas as pd
 import pytest
+from helpers import fake_bars
 
 import pipeline
-from helpers import fake_bars
-from signals import Cfg
+from signals import Rules
 
-LOOSE = Cfg(entry=0.55, exit=0.45, persist=2, cooldown=1)
+LOOSE = Rules(entry=0.55, exit=0.45, persist=2, cooldown=1)
 
 
 def test_backtest_runs_and_compounds():
@@ -47,7 +47,10 @@ def test_backtest_decisions_do_not_depend_on_future_bars():
     bars = fake_bars(400, seed=5)
     short = pipeline.run_analysis("x", "y", "baseline", LOOSE, 100000, bars=bars.iloc[:250])
     full = pipeline.run_analysis("x", "y", "baseline", LOOSE, 100000, bars=bars)
-    done = lambda r: [t for t in r["trades"] if t["status"] == "CLOSED"]
+
+    def done(run):
+        return [t for t in run["trades"] if t["status"] == "CLOSED"]
+
     assert done(short) and done(short) == done(full)[:len(done(short))]
 
 
